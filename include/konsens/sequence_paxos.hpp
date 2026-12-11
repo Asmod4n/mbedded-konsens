@@ -139,6 +139,11 @@ struct taken_log {
     std::uint64_t log_len() const { return sync_idx + suffix.size(); }
 };
 
+constexpr std::size_t majority_of(const std::size_t node_count) noexcept
+{
+    return node_count / 2 + 1;
+}
+
 struct leader_state {
     ballot n_leader;
     std::vector<node_id> nodes;
@@ -173,7 +178,7 @@ struct leader_state {
         return static_cast<std::size_t>(std::ranges::distance(nodes.begin(), it));
     }
 
-    std::size_t majority() const { return nodes.size() / 2 + 1; }
+    std::size_t majority() const { return majority_of(nodes.size()); }
 
     void increment_seq_num_session(node_id pid)
     {
@@ -291,10 +296,24 @@ struct build_state {
     bool answered;
 };
 
+enum class repair_answer : std::uint8_t {
+    have,
+    dont_have,
+    have_faulty,
+    different,
+};
+
+struct answer_of_a_peer {
+    repair_answer answer;
+    ballot promise;
+    friend bool operator==(const answer_of_a_peer&, const answer_of_a_peer&) = default;
+};
+
 struct damaged_range {
     index_range range;
     std::map<node_id, std::vector<entry>> copies;
     std::optional<std::vector<entry>> passed;
+    std::map<node_id, answer_of_a_peer> answers;
 };
 
 struct decided_update {
@@ -1085,6 +1104,7 @@ public:
     std::uint64_t get_verified_idx() const { return verified_idx_; }
     bool votes() const { return !error_ && !build_ && !retired_ && !repair_; }
     bool repairs() const { return repair_.has_value(); }
+    const std::optional<std::vector<damaged_range>>& get_repair() const { return repair_; }
     bool retired() const { return retired_; }
     bool building() const { return build_.has_value(); }
     std::uint64_t get_config_first_idx() const { return config_first_idx_; }
@@ -1207,7 +1227,7 @@ public:
         state_ = {role::follower, phase::none};
         repair_.emplace();
         for (const auto r : ranges) {
-            repair_->push_back({r, {}, std::nullopt});
+            repair_->push_back({r, {}, std::nullopt, {}});
         }
         ask_again_for_the_repair();
     }
@@ -2269,7 +2289,21 @@ private:
             }
             entries = std::move(*read);
         }
-        outgoing_.push_back({pid_, from, repair_entries{req.nonce, req.from_idx, std::move(entries)}});
+        chain_hash before{};
+        chain_hash after{};
+        if (req.from_idx <= m->log_len) {
+            const auto b = read_prefix_chain_hash_in(*t, req.from_idx);
+            const auto a = read_prefix_chain_hash_in(*t, req.from_idx + entries.size());
+            if (b && a) {
+                before = *b;
+                after = *a;
+            } else {
+                entries.clear();
+            }
+        }
+        outgoing_.push_back(
+            {pid_, from,
+             repair_entries{req.nonce, req.from_idx, std::move(entries), m->promise, m->log_len, before, after}});
         return {};
     }
 
@@ -2283,7 +2317,14 @@ private:
         }
         auto& copy = d->copies[from];
         const auto count = std::min(d->range.to_idx - msg.from_idx, std::uint64_t{max_build_entries});
-        if (msg.from_idx != d->range.from_idx + copy.size() || msg.entries.size() != count) {
+        if (msg.from_idx != d->range.from_idx + copy.size()) {
+            return {};
+        }
+        if (msg.entries.size() != count) {
+            if (msg.from_idx == d->range.from_idx) {
+                d->answers[from] = {answer_to_a_short_copy(msg), msg.promise};
+            }
+            d->copies.erase(from);
             return {};
         }
         copy.insert(copy.end(), msg.entries.begin(), msg.entries.end());
@@ -2304,24 +2345,77 @@ private:
             return std::unexpected(fits.error());
         }
         if (*fits) {
+            d->answers[from] = {repair_answer::have, msg.promise};
             d->passed = std::move(copy);
+            d->copies.erase(from);
+            return {};
         }
+        const auto differs = copy_of_one_entry_differs(*t, d->range, copy, msg);
+        if (!differs) [[unlikely]] {
+            return std::unexpected(differs.error());
+        }
+        d->answers[from] = {*differs ? repair_answer::dont_have : repair_answer::different, msg.promise};
         d->copies.erase(from);
         return {};
+    }
+
+    static repair_answer answer_to_a_short_copy(const repair_entries& msg)
+    {
+        if (msg.entries.empty() && msg.log_len <= msg.from_idx) {
+            return repair_answer::dont_have;
+        }
+        if (msg.log_len > msg.from_idx + msg.entries.size()) {
+            return repair_answer::have_faulty;
+        }
+        return repair_answer::different;
+    }
+
+    template <typename T>
+    std::expected<bool, std::error_code> copy_of_one_entry_differs(const T& t, const index_range r,
+                                                                   const std::span<const entry> copy,
+                                                                   const repair_entries& msg) const
+    {
+        if (r.to_idx - r.from_idx != 1) {
+            return false;
+        }
+        const auto own = read_prefix_chain_hash_in(t, r.from_idx);
+        if (!own) [[unlikely]] {
+            return std::unexpected(own.error());
+        }
+        return *own == msg.chain_before &&
+               compute_chain_hash(sha256_, msg.chain_before, r.from_idx, copy) == msg.chain_after;
+    }
+
+    bool a_majority_does_not_hold(const damaged_range& d, const meta_record& m) const
+    {
+        const auto count = std::ranges::count_if(d.answers, [&m](const auto& a) {
+            return a.second.answer == repair_answer::dont_have && a.second.promise > m.accepted_round;
+        });
+        return d.range.from_idx >= m.decided_idx && static_cast<std::size_t>(count) >= majority_of(nodes_.size());
     }
 
     result write_the_passed_copies()
     {
         incoming_.clear();
-        if (std::ranges::none_of(*repair_, [](const damaged_range& d) { return d.passed.has_value(); })) {
-            return {};
-        }
         auto t = internal_storage_.begin();
         if (!t) [[unlikely]] {
             return std::unexpected(t.error());
         }
+        const auto m = t->get_meta();
+        if (!m) [[unlikely]] {
+            return std::unexpected(m.error());
+        }
+        const auto open = std::ranges::find_if(*repair_, [](const damaged_range& d) { return !d.passed; });
+        std::optional<std::uint64_t> discard_from;
+        if (open != repair_->end() && a_majority_does_not_hold(*open, *m)) {
+            discard_from = open->range.from_idx;
+        }
+        if (!discard_from &&
+            std::ranges::none_of(*repair_, [](const damaged_range& d) { return d.passed.has_value(); })) {
+            return {};
+        }
         for (const auto& d : *repair_) {
-            if (!d.passed) {
+            if (!d.passed || (discard_from && d.range.from_idx >= *discard_from)) {
                 continue;
             }
             if (auto w = t->replace_entries(d.range.from_idx, *d.passed); !w) [[unlikely]] {
@@ -2329,11 +2423,28 @@ private:
                 throw write_error(w.error(), "konsens: the storage failed to write a repair");
             }
         }
+        if (discard_from) {
+            if (auto w = t->truncate_entries(*discard_from); !w) [[unlikely]] {
+                write_unfinished_ = true;
+                throw write_error(w.error(), "konsens: the storage failed to discard the entries of a repair");
+            }
+        }
+        const auto after = t->get_meta();
+        if (!after) [[unlikely]] {
+            return std::unexpected(after.error());
+        }
         write_unfinished_ = true;
         if (auto c = std::move(*t).commit(); !c) [[unlikely]] {
             throw write_error(c.error(), "konsens: the storage failed to commit a repair");
         }
         write_unfinished_ = false;
+        if (discard_from) {
+            mark_ = mark_of(*after);
+            verified_idx_ = std::min(verified_idx_, *discard_from);
+            lower_the_synced_len(*discard_from);
+            std::erase_if(*repair_,
+                          [&discard_from](const damaged_range& d) { return d.range.from_idx >= *discard_from; });
+        }
         std::erase_if(*repair_, [](const damaged_range& d) { return d.passed.has_value(); });
         if (!repair_->empty()) {
             return {};

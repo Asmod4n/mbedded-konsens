@@ -392,6 +392,8 @@ TEST_CASE("a missing row and a damaged last record are repaired from the peers")
 // A repair never takes a copy that differs from the lost bytes. Peers with
 // another entry at the damaged index give a chain that does not give the
 // chain of the next record, so the node stays silent and writes nothing.
+// The peers hold the promise of the round of node 1, so their answers do
+// not discard the entry either (plan repair-discard-and-limit 3.3).
 TEST_CASE("a copy with another entry at the index is refused and the node stays silent")
 {
     auto c = cluster_with_damage_at_node_1([](const std::filesystem::path& d) { flip_a_byte(d, 2, tail_size + 1); });
@@ -478,13 +480,19 @@ TEST_CASE("a peer answers the entries it holds, and a peer in repair stops befor
     const auto whole = healthy.take_outgoing_messages();
     REQUIRE(whole.size() == 1);
     const auto all = written_entries();
-    CHECK(whole.front().msg == konsens::paxos_msg{konsens::repair_entries{9, 1, {all.begin() + 1, all.end()}}});
+    const auto& w = std::get<konsens::repair_entries>(whole.front().msg);
+    CHECK(w.from_idx == 1);
+    CHECK(w.entries == std::vector<konsens::entry>{all.begin() + 1, all.end()});
+    CHECK(w.log_len == log_len);
     auto& repairing = c.nodes.front();
     REQUIRE(repairing.handle({3, 1, konsens::repair_request{9, 1, log_len}}));
     REQUIRE(repairing.commit());
     const auto part = repairing.take_outgoing_messages();
     REQUIRE(part.size() == 1);
-    CHECK(part.front().msg == konsens::paxos_msg{konsens::repair_entries{9, 1, {all.begin() + 1, all.begin() + 3}}});
+    const auto& p = std::get<konsens::repair_entries>(part.front().msg);
+    CHECK(p.from_idx == 1);
+    CHECK(p.entries == std::vector<konsens::entry>{all.begin() + 1, all.begin() + 3});
+    CHECK(p.log_len > p.from_idx + p.entries.size());
 }
 
 // Plan of the repair, item 8: the count of automatic repairs survives a
@@ -512,4 +520,275 @@ TEST_CASE("the count of repairs survives a close, and a changed byte of it is cr
     REQUIRE(sqlite3_close(db) == SQLITE_OK);
     const auto own = sqlite_storage::open_node_storage_in(directory);
     CHECK(own.get_repair_count() == std::unexpected(make_error_code(konsens::storage_errc::crc_mismatch)));
+}
+
+namespace {
+
+// The log of node 1 is accepted in round 1. A peer that took part in a
+// later round holds the promise of round 2.
+const ballot later_round = ballot_of(2, 2);
+
+std::filesystem::path directory_with(const std::vector<entry>& entries, const ballot promise,
+                                     const std::uint64_t decided)
+{
+    const auto directory = sqlite_storage::new_directory();
+    auto storage = sqlite_storage::open_in(directory);
+    sqlite_storage::write(storage, [&entries, &promise, decided](auto& t) {
+        REQUIRE(t.append_entries(entries));
+        REQUIRE(t.set_promise(promise));
+        REQUIRE(t.set_accepted_round(promise));
+        REQUIRE(t.set_decided_index(decided));
+    });
+    return directory;
+}
+
+std::vector<entry> first_entries(const std::uint64_t count)
+{
+    const auto all = written_entries();
+    return {all.begin(), std::next(all.begin(), static_cast<std::ptrdiff_t>(count))};
+}
+
+// Node 1 holds the log of directory_with_a_log with a damage; nodes 2 and 3
+// hold the logs that the test gives.
+template <typename Damage>
+cluster cluster_with_peers(const Damage& damage, const std::filesystem::path& second,
+                           const std::filesystem::path& third)
+{
+    cluster c;
+    c.directories = {directory_with_a_log(), second, third};
+    damage(c.directories.front());
+    for (node_id pid = 1; pid <= 3; ++pid) {
+        c.nodes.push_back(node_on(c.directories.at(pid - 1), pid));
+    }
+    return c;
+}
+
+std::vector<konsens::repair_answer> answers_of(const sp_t& sp, const std::uint64_t from_idx)
+{
+    std::vector<konsens::repair_answer> answers;
+    for (const auto& d : *sp.get_repair()) {
+        if (d.range.from_idx == from_idx) {
+            for (const auto& a : d.answers) {
+                answers.push_back(a.second.answer);
+            }
+        }
+    }
+    return answers;
+}
+
+}
+
+// Plan repair-discard-and-limit 3.3, after PAR (FAST 2018) 3.4.2: the last
+// entry of node 1 is damaged, and neither peer holds it. Both peers took
+// part in a later round, so neither can accept the entry of round 1 again.
+// A majority without node 1 does not hold the entry, so it was never
+// chosen, and node 1 discards it and votes again. Review B1: the discard
+// lowers the length of the log under the high-water mark, so the scan and
+// a new start must still pass.
+TEST_CASE("a majority that does not hold a damaged entry and promised a later round discards it")
+{
+    auto c = cluster_with_peers([](const std::filesystem::path& d) { flip_a_byte(d, log_len - 1, tail_size + 1); },
+                                directory_with(first_entries(log_len - 1), later_round, decided_idx),
+                                directory_with(first_entries(log_len - 1), later_round, decided_idx));
+    auto& n = c.nodes.front();
+    const auto after = deliver(c, deliver(c, start_the_repair(n)));
+    CHECK(n.votes());
+    CHECK_FALSE(n.repairs());
+    CHECK(only<konsens::prepare_req>(after).size() == 2);
+    CHECK(n.get_accepted_idx().value() == log_len - 1);
+    CHECK(n.find_the_damaged_ranges().value().empty());
+    c.nodes.clear();
+    auto again = node_on(c.directories.front(), 1);
+    CHECK(again.votes());
+    CHECK(again.get_accepted_idx().value() == log_len - 1);
+    CHECK(again.find_the_damaged_ranges().value().empty());
+}
+
+// The same answers from peers whose promise is the round of node 1 do not
+// discard: such a peer can still accept the entry from the leader of that
+// round, and the entry can be chosen after the answer.
+TEST_CASE("peers that can still accept the round of the damaged entry do not discard it")
+{
+    auto c = cluster_with_peers([](const std::filesystem::path& d) { flip_a_byte(d, log_len - 1, tail_size + 1); },
+                                directory_with(first_entries(log_len - 1), ballot_of(1, 2), decided_idx),
+                                directory_with(first_entries(log_len - 1), ballot_of(1, 2), decided_idx));
+    auto& n = c.nodes.front();
+    deliver(c, deliver(c, start_the_repair(n)));
+    CHECK(n.repairs());
+    CHECK_FALSE(n.votes());
+}
+
+// Node 1 knows that its entries up to its decided index are chosen, so it
+// never discards them, whatever the peers answer.
+TEST_CASE("a damaged entry below the own decided index is never discarded")
+{
+    const std::uint64_t damaged = decided_idx - 1;
+    auto c = cluster_with_peers([damaged](const std::filesystem::path& d) { flip_a_byte(d, damaged, tail_size + 1); },
+                                directory_with(first_entries(damaged), later_round, damaged),
+                                directory_with(first_entries(damaged), later_round, damaged));
+    auto& n = c.nodes.front();
+    deliver(c, deliver(c, start_the_repair(n)));
+    CHECK(answers_of(n, damaged) == std::vector{konsens::repair_answer::dont_have, konsens::repair_answer::dont_have});
+    CHECK(n.repairs());
+}
+
+// Review B2: a missing row is a damaged range too. The discard deletes the
+// rows from the start of the range, and a row that is missing must not make
+// the delete fail.
+TEST_CASE("a missing last row that a majority does not hold is discarded")
+{
+    auto c = cluster_with_peers([](const std::filesystem::path& d) { delete_the_row(d, log_len - 1); },
+                                directory_with(first_entries(log_len - 1), later_round, decided_idx),
+                                directory_with(first_entries(log_len - 1), later_round, decided_idx));
+    auto& n = c.nodes.front();
+    deliver(c, deliver(c, start_the_repair(n)));
+    CHECK(n.votes());
+    CHECK(n.get_accepted_idx().value() == log_len - 1);
+    CHECK(n.find_the_damaged_ranges().value().empty());
+}
+
+// A peer with another entry at the index does not hold the entry of node 1.
+// The copy of the peer is intact: its chain before the index is the chain
+// of node 1, and the copy gives the chain that the peer sent. So the answer
+// is dont_have. Review B3: a copy that a transfer changed does not give the
+// chain of the peer, and gives no decision.
+TEST_CASE("an intact other entry is dont_have, and a changed copy is no decision")
+{
+    auto other = first_entries(log_len - 1);
+    other.push_back(entry_of(0x77));
+    SUBCASE("intact")
+    {
+        auto c = cluster_with_peers([](const std::filesystem::path& d) { flip_a_byte(d, log_len - 1, tail_size + 1); },
+                                    directory_with(other, later_round, decided_idx),
+                                    directory_with(other, later_round, decided_idx));
+        auto& n = c.nodes.front();
+        deliver(c, deliver(c, start_the_repair(n)));
+        CHECK(n.votes());
+        CHECK(n.get_accepted_idx().value() == log_len - 1);
+    }
+    SUBCASE("changed in the transfer")
+    {
+        auto c = cluster_with_peers([](const std::filesystem::path& d) { flip_a_byte(d, log_len - 1, tail_size + 1); },
+                                    directory_with(other, later_round, decided_idx),
+                                    directory_with(other, later_round, decided_idx));
+        auto& n = c.nodes.front();
+        auto answers = deliver(c, start_the_repair(n));
+        for (auto& m : answers) {
+            auto& entries = std::get<konsens::repair_entries>(m.msg).entries;
+            REQUIRE(entries.size() == 1);
+            entries.front() = entry_of(0x78);
+        }
+        CHECK(deliver(c, answers).empty());
+        CHECK(answers_of(n, log_len - 1) ==
+              std::vector{konsens::repair_answer::different, konsens::repair_answer::different});
+        CHECK(n.repairs());
+    }
+}
+
+// A peer that stops before its own damage holds the entry, damaged. It
+// answers fewer entries than its log holds, and that answer does not count
+// as dont_have.
+TEST_CASE("an answer that ends before the log of the peer ends is have_faulty and does not count")
+{
+    auto c = cluster_with_damage_at_node_1(
+        [](const std::filesystem::path& d) { flip_a_byte(d, log_len - 1, tail_size + 1); });
+    auto& n = c.nodes.front();
+    auto answers = deliver(c, start_the_repair(n));
+    for (auto& m : answers) {
+        auto& a = std::get<konsens::repair_entries>(m.msg);
+        a.entries.clear();
+        a.promise = later_round;
+    }
+    CHECK(deliver(c, answers).empty());
+    CHECK(answers_of(n, log_len - 1) ==
+          std::vector{konsens::repair_answer::have_faulty, konsens::repair_answer::have_faulty});
+    CHECK(n.repairs());
+}
+
+// A range of two entries whose answer ends inside the range, at the end of
+// the log of the peer: the peer holds the first entry and not the second.
+// The node cannot say whether the peer holds its first entry without the
+// whole copy, so the answer gives no decision.
+TEST_CASE("an answer that ends inside a range at the end of the log of the peer is no decision")
+{
+    auto c = cluster_with_peers(
+        [](const std::filesystem::path& d) {
+            flip_a_byte(d, log_len - 2, tail_size + 1);
+            flip_a_byte(d, log_len - 1, tail_size + 1);
+        },
+        directory_with(first_entries(log_len - 1), later_round, decided_idx),
+        directory_with(first_entries(log_len - 1), later_round, decided_idx));
+    auto& n = c.nodes.front();
+    deliver(c, deliver(c, start_the_repair(n)));
+    CHECK(answers_of(n, log_len - 2) ==
+          std::vector{konsens::repair_answer::different, konsens::repair_answer::different});
+    CHECK(n.repairs());
+}
+
+// Review S5: the resend timeout asks again, and the answers of the first
+// round stay. A peer that does not answer again still counts.
+TEST_CASE("the answers of the peers stay across a resend")
+{
+    auto c = cluster_with_peers([](const std::filesystem::path& d) { flip_a_byte(d, log_len - 1, tail_size + 1); },
+                                directory_with(first_entries(log_len - 1), later_round, decided_idx),
+                                directory_with(first_entries(log_len - 1), ballot_of(1, 2), decided_idx));
+    auto& n = c.nodes.front();
+    deliver(c, deliver(c, start_the_repair(n)));
+    REQUIRE(n.repairs());
+    REQUIRE(n.resend_message_timeout());
+    REQUIRE(n.commit());
+    CHECK_FALSE(n.take_outgoing_messages().empty());
+    CHECK(answers_of(n, log_len - 1) ==
+          std::vector{konsens::repair_answer::dont_have, konsens::repair_answer::dont_have});
+}
+
+// Review S4: a range before the one that a majority does not hold has no
+// copy yet. The discard waits, because the node cannot write its log up to
+// the discarded range without that copy.
+TEST_CASE("a range before the discarded one that has not passed keeps the node silent")
+{
+    auto c = cluster_with_peers(
+        [](const std::filesystem::path& d) {
+            flip_a_byte(d, decided_idx - 1, tail_size + 1);
+            flip_a_byte(d, log_len - 1, tail_size + 1);
+        },
+        directory_with(first_entries(log_len - 1), later_round, decided_idx),
+        directory_with(first_entries(log_len - 1), later_round, decided_idx));
+    auto& n = c.nodes.front();
+    auto answers = deliver(c, start_the_repair(n));
+    std::erase_if(answers, [](const konsens::paxos_message& m) {
+        return std::get<konsens::repair_entries>(m.msg).from_idx == decided_idx - 1;
+    });
+    deliver(c, answers);
+    CHECK(answers_of(n, log_len - 1) ==
+          std::vector{konsens::repair_answer::dont_have, konsens::repair_answer::dont_have});
+    CHECK(n.repairs());
+}
+
+// The case of the Jepsen run of 2026-11-11: five nodes, two of them gone.
+// Two peers answer dont_have, but the majority of five is three, so the
+// entry may be chosen on the two that are gone, and the node waits, as PAR
+// 3.4.2 says.
+TEST_CASE("two dont_have answers of five nodes do not discard")
+{
+    const auto directory = directory_with_a_log();
+    flip_a_byte(directory, log_len - 1, tail_size + 1);
+    auto sp = sp_t::with({1, 1, {2, 3, 4, 5}, {}, konsens::start_kind::clean}, sqlite_storage::open_in(directory),
+                         first_nonce);
+    REQUIRE(sp.has_value());
+    static_cast<void>(sp->take_outgoing_messages());
+    start_the_repair(*sp);
+    for (node_id peer = 2; peer <= 3; ++peer) {
+        REQUIRE(sp->handle(
+            {peer, 1, konsens::repair_entries{first_nonce, log_len - 1, {}, later_round, log_len - 1, {}, {}}}));
+    }
+    REQUIRE(sp->commit());
+    CHECK(answers_of(*sp, log_len - 1) ==
+          std::vector{konsens::repair_answer::dont_have, konsens::repair_answer::dont_have});
+    CHECK(sp->repairs());
+    REQUIRE(
+        sp->handle({4, 1, konsens::repair_entries{first_nonce, log_len - 1, {}, later_round, log_len - 1, {}, {}}}));
+    REQUIRE(sp->commit());
+    CHECK(sp->votes());
+    CHECK(sp->get_accepted_idx().value() == log_len - 1);
 }

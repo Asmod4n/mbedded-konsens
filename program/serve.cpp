@@ -7,11 +7,12 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
+#include <print>
 #include <span>
 #include <stdexcept>
-#include <print>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -147,6 +148,8 @@ struct loop {
     buffer_ring client_buffers;
     std::vector<std::uint64_t> waiting_for_buffers;
     bool last_repairs{};
+    std::vector<konsens::index_range> logged_ranges{};
+    std::map<std::pair<std::uint64_t, konsens::node_id>, konsens::repair_answer> logged_answers{};
     int control_listener{-1};
     std::filesystem::path control_socket{};
     std::vector<std::uint64_t> control_calls{};
@@ -179,6 +182,47 @@ std::string_view name_of(const konsens::phase p)
         return "none";
     }
     return "unknown";
+}
+
+std::string_view name_of(const konsens::repair_answer a)
+{
+    switch (a) {
+    case konsens::repair_answer::have:
+        return "have";
+    case konsens::repair_answer::dont_have:
+        return "dont_have";
+    case konsens::repair_answer::have_faulty:
+        return "have_faulty";
+    case konsens::repair_answer::different:
+        return "different";
+    }
+    return "unknown";
+}
+
+void log_the_repair(loop& l)
+{
+    const auto& repair = l.node.get_sequence_paxos().get_repair();
+    if (!repair) {
+        l.logged_ranges.clear();
+        l.logged_answers.clear();
+        return;
+    }
+    for (const auto& d : *repair) {
+        if (!std::ranges::contains(l.logged_ranges, d.range)) {
+            std::println(std::cerr, "konsensd: node {} repairs the entries {} to {}", l.c.pid, d.range.from_idx,
+                         d.range.to_idx - 1);
+            l.logged_ranges.push_back(d.range);
+        }
+        for (const auto& [peer, a] : d.answers) {
+            const auto key = std::pair{d.range.from_idx, peer};
+            const auto logged = l.logged_answers.find(key);
+            if (logged == l.logged_answers.end() || logged->second != a.answer) {
+                std::println(std::cerr, "konsensd: node {} asked node {} for the entries {} to {}: {}", l.c.pid, peer,
+                             d.range.from_idx, d.range.to_idx - 1, name_of(a.answer));
+                l.logged_answers.insert_or_assign(key, a.answer);
+            }
+        }
+    }
 }
 
 io_uring_sqe* sqe_of(loop& l)
@@ -638,8 +682,14 @@ void log_a_change_of_state(loop& l)
     const bool repairs = l.node.get_sequence_paxos().repairs();
     if (repairs != l.last_repairs) {
         std::println(std::cerr, "konsensd: node {} {}", l.c.pid, repairs ? "repairs its store" : "ended its repair");
+        if (!repairs) {
+            if (const auto len = l.node.get_sequence_paxos().get_accepted_idx(); len) {
+                std::println(std::cerr, "konsensd: node {} holds {} entries after its repair", l.c.pid, *len);
+            }
+        }
         l.last_repairs = repairs;
     }
+    log_the_repair(l);
     const bool waits = waits_in_a_repair(l);
     if (waits != l.last_waits_in_a_repair) {
         if (waits) {

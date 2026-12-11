@@ -122,6 +122,7 @@ public:
         [[nodiscard]] std::expected<void, std::error_code> append_entries(std::span<const entry> entries);
         [[nodiscard]] std::expected<void, std::error_code> replace_entries(std::uint64_t from_idx,
                                                                            std::span<const entry> entries);
+        [[nodiscard]] std::expected<void, std::error_code> truncate_entries(std::uint64_t from_idx);
         [[nodiscard]] std::expected<void, std::error_code> append_on_prefix(std::uint64_t from_idx,
                                                                             std::span<const entry> entries);
         [[nodiscard]] std::expected<void, std::error_code> set_promise(ballot promise);

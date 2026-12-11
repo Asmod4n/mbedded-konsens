@@ -258,7 +258,8 @@ std::vector<message> every_kind()
         paxos(konsens::prepare_req{ballot_from(10)}),
         paxos(konsens::prepare{ballot_from(10), 20, ballot_from(30), 40}),
         paxos(konsens::promise{ballot_from(10), ballot_from(20), 30, 31, std::nullopt, {}, {}}),
-        paxos(konsens::promise{ballot_from(10), ballot_from(20), 30, 31, konsens::log_sync{five_entries(), 32}, {}, {}}),
+        paxos(
+            konsens::promise{ballot_from(10), ballot_from(20), 30, 31, konsens::log_sync{five_entries(), 32}, {}, {}}),
         paxos(konsens::accept_sync{ballot_from(10), {20, 21}, 22, konsens::log_sync{five_entries(), 23}, {}}),
         paxos(konsens::accept_decide{ballot_from(10), {20, 21}, 22, five_entries(), {}}),
         paxos(konsens::accepted{ballot_from(10), 20, {}}),
@@ -290,12 +291,13 @@ std::vector<message> every_kind()
                                        .result = payload_of({0xa0}),
                                        .result_crc = 55,
                                        .out = {56, 57},
-                                       .rejected = true}}, {}}),
+                                       .rejected = true}},
+                                     {}}),
         paxos(konsens::build_request{10, 20}),
         paxos(konsens::build_response{10, 20, five_entries(), chain_from(30), 40, chain_from(50)}),
         paxos(konsens::build_refused{10}),
         paxos(konsens::repair_request{10, 20, 30}),
-        paxos(konsens::repair_entries{10, 20, five_entries()}),
+        paxos(konsens::repair_entries{10, 20, five_entries(), ballot_from(30), 40, chain_from(50), chain_from(60)}),
         ble(konsens::heartbeat_request{10}),
         ble(konsens::heartbeat_reply{10, ballot_from(20), ballot_from(30), true}),
         ble(konsens::heartbeat_reply{10, ballot_from(20), ballot_from(30), false}),
@@ -386,14 +388,19 @@ TEST_CASE("each kind of message has its fixed kind byte")
         {paxos(konsens::answer{ballot_from(10), 20, 21, 22, {}, 0}), 13},
         {paxos(konsens::try_again{ballot_from(10), 20}), 14},
         {paxos(konsens::refused{ballot_from(10), 20, konsens::refusal_reason::crc_mismatch}), 15},
-        {paxos(konsens::work{
-             ballot_from(10), 20, entry{entry_kind::normal}, 21, 22, chain_from(23), {{entry{entry_kind::normal}}, 24}}),
+        {paxos(konsens::work{ballot_from(10),
+                             20,
+                             entry{entry_kind::normal},
+                             21,
+                             22,
+                             chain_from(23),
+                             {{entry{entry_kind::normal}}, 24}}),
          16},
         {paxos(konsens::build_request{10, 20}), 17},
         {paxos(konsens::build_response{10, 20, {}, chain_from(30), 40, chain_from(50)}), 18},
         {paxos(konsens::build_refused{10}), 19},
         {paxos(konsens::repair_request{10, 20, 30}), 20},
-        {paxos(konsens::repair_entries{10, 20, {}}), 21},
+        {paxos(konsens::repair_entries{10, 20, {}, ballot_from(30), 40, chain_from(50), chain_from(60)}), 21},
         {ble(konsens::heartbeat_request{10}), 22},
         {ble(konsens::heartbeat_reply{10, ballot_from(20), ballot_from(30), true}), 23},
         {shutdown(konsens::cluster_shutdown{ballot_from(10), 20}), 24},
@@ -699,7 +706,13 @@ TEST_CASE("a build_response with an entry of a foreign field gives entry_field_o
 // check of the chain, as the entries of a build_response are.
 TEST_CASE("a repair_entries with an entry of a foreign field gives entry_field_of_another_kind")
 {
-    const auto m = paxos(konsens::repair_entries{10, 20, {entry{.kind = entry_kind::normal, .session = 1}}});
+    const auto m = paxos(konsens::repair_entries{10,
+                                                 20,
+                                                 {entry{.kind = entry_kind::normal, .session = 1}},
+                                                 ballot_from(30),
+                                                 40,
+                                                 chain_from(50),
+                                                 chain_from(60)});
     const auto bytes = konsens::encode(m);
     REQUIRE(bytes.has_value());
     CHECK(error_of(*bytes) == wire_errc::entry_field_of_another_kind);

@@ -720,7 +720,8 @@ std::expected<void, std::error_code> put_entries(const link& l, meta_record& m, 
     return {};
 }
 
-std::expected<void, std::error_code> delete_entries(const link& l, const std::uint64_t from, const std::uint64_t to)
+std::expected<std::uint64_t, std::error_code> delete_the_rows_between(const link& l, const std::uint64_t from,
+                                                                      const std::uint64_t to)
 {
     if (!key_fits_in_an_sqlite_integer(to)) [[unlikely]] {
         return std::unexpected(std::make_error_code(std::errc::value_too_large));
@@ -734,9 +735,18 @@ std::expected<void, std::error_code> delete_entries(const link& l, const std::ui
         return std::unexpected(fail(l, bound));
     }
     if (auto r = run(l, s); !r) [[unlikely]] {
-        return r;
+        return std::unexpected(r.error());
     }
-    if (static_cast<std::uint64_t>(sqlite3_changes64(l.db)) != to - from) [[unlikely]] {
+    return static_cast<std::uint64_t>(sqlite3_changes64(l.db));
+}
+
+std::expected<void, std::error_code> delete_entries(const link& l, const std::uint64_t from, const std::uint64_t to)
+{
+    const auto deleted = delete_the_rows_between(l, from, to);
+    if (!deleted) [[unlikely]] {
+        return std::unexpected(deleted.error());
+    }
+    if (*deleted != to - from) [[unlikely]] {
         return std::unexpected(make_error_code(storage_errc::missing_entry));
     }
     return {};
@@ -1527,6 +1537,36 @@ persistent_storage::transaction::replace_entries(const std::uint64_t from_idx, c
         return std::unexpected(m.error());
     }
     return put_repaired_entries(l, *m, env_->record, from_idx, entries);
+}
+
+std::expected<void, std::error_code> persistent_storage::transaction::truncate_entries(const std::uint64_t from_idx)
+{
+    throw_if_no_environment(env_);
+    throw_if_nested_is_open(env_->nested_open);
+    if (auto f = refuse_after_a_failure(env_->of_writer()); !f) [[unlikely]] {
+        return f;
+    }
+    env_->written = true;
+    env_->log_written = true;
+    env_->entry_writes += 1;
+    const auto l = env_->of_writer();
+    auto m = env_->read_the_meta();
+    if (!m) [[unlikely]] {
+        return std::unexpected(m.error());
+    }
+    if (from_idx >= m->log_len) {
+        return {};
+    }
+    if (auto deleted = delete_the_rows_between(l, from_idx, m->log_len); !deleted) [[unlikely]] {
+        return std::unexpected(deleted.error());
+    }
+    const auto chain = chain_hash_before(l, from_idx);
+    if (!chain) [[unlikely]] {
+        return std::unexpected(chain.error());
+    }
+    m->log_len = from_idx;
+    m->last_chain_hash = *chain;
+    return env_->write_the_meta(*m);
 }
 
 std::expected<void, std::error_code>

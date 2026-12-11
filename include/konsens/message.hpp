@@ -240,6 +240,10 @@ struct repair_entries {
     std::uint64_t nonce;
     std::uint64_t from_idx;
     std::vector<entry> entries;
+    ballot promise;
+    std::uint64_t log_len;
+    chain_hash chain_before;
+    chain_hash chain_after;
     friend bool operator==(const repair_entries&, const repair_entries&) = default;
 };
 
@@ -355,8 +359,10 @@ CBOR_DEFINE_TYPE(konsens::build_response, cbor::tag{35695}, CBOR_MEMBER(konsens:
 CBOR_DEFINE_TYPE(konsens::build_refused, cbor::tag{35696}, CBOR_MEMBER(konsens::build_refused, nonce));
 CBOR_DEFINE_TYPE(konsens::repair_request, cbor::tag{35700}, CBOR_MEMBER(konsens::repair_request, nonce),
                  CBOR_MEMBER(konsens::repair_request, from_idx), CBOR_MEMBER(konsens::repair_request, to_idx));
-CBOR_DEFINE_TYPE(konsens::repair_entries, cbor::tag{35701}, CBOR_MEMBER(konsens::repair_entries, nonce),
-                 CBOR_MEMBER(konsens::repair_entries, from_idx), CBOR_MEMBER(konsens::repair_entries, entries));
+CBOR_DEFINE_TYPE(konsens::repair_entries, cbor::tag{35704}, CBOR_MEMBER(konsens::repair_entries, nonce),
+                 CBOR_MEMBER(konsens::repair_entries, from_idx), CBOR_MEMBER(konsens::repair_entries, entries),
+                 CBOR_MEMBER(konsens::repair_entries, promise), CBOR_MEMBER(konsens::repair_entries, log_len),
+                 CBOR_MEMBER(konsens::repair_entries, chain_before), CBOR_MEMBER(konsens::repair_entries, chain_after));
 CBOR_DEFINE_TYPE(konsens::heartbeat_request, cbor::tag{35697}, CBOR_MEMBER(konsens::heartbeat_request, round));
 CBOR_DEFINE_TYPE(konsens::heartbeat_reply, cbor::tag{35698}, CBOR_MEMBER(konsens::heartbeat_reply, round),
                  CBOR_MEMBER(konsens::heartbeat_reply, ballot), CBOR_MEMBER(konsens::heartbeat_reply, leader),

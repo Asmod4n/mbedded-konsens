@@ -287,9 +287,10 @@ TEST_CASE("a leader change before the decide shuts nobody down")
 }
 
 // Plan 4.6 and 2.5: a node in a repair takes the message of a ballot that
-// is not below its promise, acknowledges it and stops cleanly. Its next
-// start repairs by itself, because a repair that a clean stop interrupts
-// does not count.
+// is not below its promise, acknowledges it and stops cleanly. The repair
+// that the stop interrupts counts as a start (owner 2026-12-11), so with the
+// default limit of one start the next start waits for the operator, and
+// the operator allows one more repair.
 TEST_CASE("a node in a repair takes the cluster shutdown and stops")
 {
     cluster c;
@@ -320,7 +321,8 @@ TEST_CASE("a node in a repair takes the cluster shutdown and stops")
         c.restart(p);
     }
     CHECK(c.at(repairing).get_sequence_paxos().repairs());
-    CHECK_FALSE(c.at(repairing).waits_for_the_operator());
+    CHECK(c.at(repairing).waits_for_the_operator());
+    REQUIRE(c.at(repairing).allow_one_more_repair());
     c.steps();
     for (const auto& n : c.nodes) {
         CHECK(n.get_sequence_paxos().votes());

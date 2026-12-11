@@ -375,6 +375,7 @@ struct counted_storage {
         {
             return t_.replace_entries(from_idx, entries);
         }
+        auto truncate_entries(const std::uint64_t from_idx) { return t_.truncate_entries(from_idx); }
         auto append_on_prefix(const std::uint64_t from_idx, const std::span<const konsens::entry> entries)
         {
             return t_.append_on_prefix(from_idx, entries);

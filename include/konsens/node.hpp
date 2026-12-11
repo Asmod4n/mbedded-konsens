@@ -1356,6 +1356,11 @@ private:
 
     result vote_again_after_the_repair()
     {
+        const auto log_len = seq_paxos_.get_accepted_idx();
+        if (!log_len) [[unlikely]] {
+            return std::unexpected(log_len.error());
+        }
+        own_.erase(own_.lower_bound(*log_len), own_.end());
         const auto promise = seq_paxos_.get_promise();
         if (!promise) [[unlikely]] {
             return std::unexpected(promise.error());
