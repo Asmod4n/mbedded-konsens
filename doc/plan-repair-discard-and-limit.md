@@ -1,9 +1,11 @@
-# Plan: a repair discards an uncommitted entry, and a limit ends a repair that waits
+# Plan: a repair discards an uncommitted entry, and a limit counts the starts of a repair
 
 Branch repair-discard-and-limit, from main 920bd46. Owner 2026-12-11
 10:28: each attempt of a repair counts, the limit is configurable, and at
 the limit the node gives up. Owner 10:32 ("Okay"): the discard rule of
-PAR and the limit, as a plan with a review.
+PAR and the limit, as a plan with a review. Review:
+doc/review-plan-repair-discard-and-limit.md; its findings B1 to B3 and
+S1 to S6 are folded in below.
 
 Marks: "provisional" marks a form or a name that waits on the owner.
 
@@ -80,99 +82,111 @@ answers have, not dontHave.
 ### 3.1 The limit (owner 10:28)
 
 1. `node_config` gets `std::uint64_t automatic_repairs` with the
-   default `default_automatic_repairs` = 1. The constant
-   `automatic_repairs` goes. The name is the name of the constant that
-   the field replaces. The default is the value of that constant.
+   default `default_automatic_repairs` = 1, the value of the constant
+   `automatic_repairs` that the field replaces. konsensd reads the key
+   `automatic_repairs` from its table `[node]`; a missing key takes the
+   default.
 2. `start_the_repair` writes `count + 1` into node.db before the local
-   repair, and only when the count is below the limit. At the limit it
+   repair, when the count is below the limit. At the limit the node
    waits for the operator, as today. `vote_again_after_the_repair`
-   writes no count.
-3. So a repair that a stop or a crash interrupts counts. This replaces
-   the rule of 2026-11-09 "the stopped repair does not count".
-4. `automatic_repairs = 0` is valid: every repair waits for the
-   operator.
-5. `allow_one_more_repair` writes 0, and its `start_the_repair` counts
-   1, as today.
-6. konsensd reads `automatic_repairs` from the table `[node]` of its
-   TOML file. A value that is missing takes the default.
+   writes no count. So a repair that a stop interrupts counts. This
+   replaces "the stopped repair does not count" (owner 2026-11-09). A
+   crash in a repair retires the node, as today.
+3. `allow_one_more_repair` writes 0 and starts one repair past the limit,
+   and that repair counts 1. So `automatic_repairs = 0` makes every
+   repair wait for the operator, and the operator can still allow one.
+4. Within one start the node asks again at each resend timeout and
+   waits, as PAR says (section 2, item 4). The limit counts starts, not
+   rounds of asking. Owner question: count the rounds too.
 
 ### 3.2 The answer of a peer
 
-1. `repair_entries` gets two members at the end: `ballot promise` and
-   `std::uint64_t log_len`, both from the meta record of the peer in
-   the read transaction of the answer. The changed struct gets a new
-   tag, 35704, and 35701 is no longer used (owner 2026-12-08: a struct
-   that changes gets a new tag). Provisional: the tag.
+1. `repair_entries` gets four members at the end, all read in the read
+   transaction of the answer: `ballot promise` and `std::uint64_t
+   log_len` from the meta record of the peer, `chain_hash chain_before`
+   (the chain of the peer before `from_idx`) and `chain_hash
+   chain_after` (the chain of the peer after the last entry of the
+   answer). The changed struct gets the new tag 35704; 35701 is no
+   longer used (owner 2026-12-08: a struct that changes gets a new tag).
+   Provisional: the tag.
 2. The node classifies the first answer of a peer for a range, the one
-   whose `from_idx` is the start of the range:
+   whose `from_idx` is the start of the range. The enum is
+   `repair_answer`: have, dont_have, have_faulty (PAR) and different
+   (doc/plan-repair.md 4.9). Provisional: the names.
    - have: the whole copy passes `copy_fits_the_chain`. As today.
    - dont_have: the answer holds no entry and `log_len <= from_idx`; or
-     the range is one entry and the copy of that entry does not pass.
+     the range is one entry, `chain_before` equals the own chain before
+     `from_idx`, the copy gives `chain_after`, and `chain_after` does not
+     give the chain of the next own record (review B3).
    - have_faulty: the answer holds fewer entries than asked and
-     `log_len` is greater than the end of the answer. The peer stopped
-     at its own damage.
-   - different: a copy of more than one entry that does not pass. The
-     node cannot say which entry differs. It counts as no decision.
-3. Names: have, dont_have and have_faulty come from PAR; different
-   comes from doc/plan-repair.md 4.9. The enum is `repair_answer`.
-   Provisional: the names.
+     `log_len` is greater than the end of the answer.
+   - different: every other answer. It is no decision.
+3. The answers stay for the whole start of the repair. A resend asks
+   again but keeps them.
+4. A dont_have answer with no entry depends on an intact transfer, as
+   every other message of the protocol does. TLS (owner 2026-10-17)
+   covers it.
 
 ### 3.3 The discard (PAR, rule 3)
 
-1. A range is discarded when the count of distinct peers with
-   dont_have and `promise > accepted_round` of the node reaches the
-   majority of the configuration (`(peers + 1) / 2 + 1`). The node does
-   not count itself.
-2. A range never is discarded when `from_idx < decided_idx` of the
-   node. The node knows those entries are decided.
-3. The discard writes, in the transaction of
-   `write_the_passed_copies`, the passed copies of the ranges before it
-   and then `append_on_prefix(from_idx, {})`. The ranges at and after
-   `from_idx` go. Then the node scans again and votes again, as after a
-   repair today.
-4. After the discard the node holds a shorter log with the same
-   accepted round. Its promise reports that shorter log. A leader then
-   syncs the log as for any follower that lags.
+1. A range is discarded when the count of distinct peers that answer
+   dont_have with `promise > accepted_round` of the node reaches the
+   majority of the configuration. The node does not count itself.
+2. A range is never discarded when `from_idx < decided_idx` of the node,
+   and only when every range before it has passed (review S4).
+3. One write transaction writes the passed copies before the range and
+   then calls the new storage member `truncate_entries(from_idx)`
+   (provisional; Raft calls this a truncation). It deletes every row
+   from `from_idx`, also where a row is missing (review B2), and writes
+   `log_len = from_idx` and the chain before `from_idx` into the meta
+   record. Every storage of the tests implements it.
+4. After the commit the node sets its high-water mark to the mark of the
+   new meta record (review B1), lowers `verified_idx_` and the synced
+   length to at most `from_idx`, and the node drops its own results at
+   and after the new log length (review S3). Then it scans again and
+   votes again, as after a repair today. A leader then syncs its log as
+   for any follower that lags.
 
 ### 3.4 What the operator sees
 
 1. `sequence_paxos` gets `get_repair()`, which returns the damaged
    ranges with the answer of each peer.
-2. konsensd logs each range at the start of a repair, and each change
-   of the answer of a peer: `konsensd: node 3 repairs entries 120 to
-   121; node 1 answers dont_have`. konsensd logs a discard:
-   `konsensd: node 3 discards entries from 120, a majority does not hold
-   them`. konsensd logs the count at the start of a repair: `repair 1 of
-   1`.
+2. konsensd logs the count at each start of a repair (`repair 1 of 1`),
+   each range, each change of the answer of a peer, and a discard.
 
 ## 4. Tests
 
 Each test uses the public API.
 
 test_repair.cpp:
-1. A peer with a shorter log and a higher promise answers dont_have; a
-   majority of such answers discards the range and all after it; the
-   node votes again; the log is the prefix before the range.
+1. A majority of dont_have answers with a higher promise discards the
+   range and all after it. The node votes, scans its log, stops cleanly
+   and starts again. A leader then syncs it, and all logs are equal.
 2. The same answers with a promise equal to the accepted round of the
-   node do not discard; the node waits.
-3. A range at or below the own decided index is never discarded.
-4. A peer that stops at its own damage answers have_faulty, and its
-   answer does not count.
-5. A one-entry copy that does not pass counts as dont_have; a copy of
-   two entries that does not pass is different and does not count.
-6. A minority of dont_have answers does not discard (five nodes, two
-   answer, the case of the Jepsen run).
+   node do not discard. The test at test_repair.cpp:395 states this.
+3. A range below the own decided index is never discarded.
+4. A missing row is discarded.
+5. A one-entry copy with a changed byte and the chain of the peer is no
+   decision.
+6. A peer in its own repair answers have_faulty and does not count.
+7. An answer whose log ends inside a range of two entries is no
+   decision.
+8. The answers stay across a resend.
+9. A range before the discarded one that has not passed keeps the node
+   silent.
+10. A minority of dont_have answers does not discard (five nodes, two
+    answer: the case of the Jepsen run).
 
 test_node.cpp:
-7. A stop during a repair counts: with `automatic_repairs = 1` the next
-   start waits for the operator. The test at test_node.cpp:731 changes
-   to `automatic_repairs = 2`.
-8. With `automatic_repairs = 3` three repairs run by themselves and the
-   fourth waits; with 0 the first waits.
+11. A stop during a repair counts. With the limit 1, the next start
+    waits for the operator. The test at test_node.cpp:731 takes
+    `automatic_repairs = 2`.
+12. With the limit 3, three repairs run by themselves and the fourth
+    waits. With 0 the first waits, and `allow_one_more_repair` starts
+    it.
 
-test_wire.cpp: the round trip of `repair_entries` with the new members.
-program/test: the TOML key `automatic_repairs`; three_nodes.sh:298
-changes to the new count.
+test_wire.cpp: `repair_entries` with its new members. program/test: the
+key `automatic_repairs`; three_nodes.sh:298 takes the new count.
 
 ## 5. Not in this plan
 
