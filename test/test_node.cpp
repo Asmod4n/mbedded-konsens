@@ -725,18 +725,24 @@ TEST_CASE("a leader that finds a damage in a step repairs it from its peers and 
 // stops ends clean on every node, also on a node in a repair. Before, a
 // stop in a repair was a wrong use, and a SIGTERM waited for a peer that
 // was gone (Jepsen, rw-register, node 2). The repair that the stop
-// interrupts does not count, so the next start repairs by itself and does
-// not wait for the operator. The mark keeps the verified index: a lower
-// one made a promise report fewer entries (plan clean-stop, item 17).
+// interrupts counts as a start (owner 2026-12-11), so node 1 takes a limit
+// of two starts here, and its next start repairs by itself. The mark keeps
+// the verified index: a lower one made a promise report fewer entries
+// (plan clean-stop, item 17).
 TEST_CASE("a node that stops in a repair starts clean, repairs by itself and votes")
 {
     std::vector<std::filesystem::path> directories;
     std::vector<std::filesystem::path> own_directories;
     std::vector<node_t> nodes;
+    const auto with_two_repairs = [](const node_id p) {
+        auto c = config_of(p);
+        c.automatic_repairs = 2;
+        return c;
+    };
     for (node_id p = 1; p <= 3; ++p) {
         directories.push_back(sqlite_storage::new_directory());
         own_directories.push_back(sqlite_storage::new_directory());
-        nodes.push_back(*node_t::with(config_of(p), sqlite_storage::open_in(directories.back()),
+        nodes.push_back(*node_t::with(with_two_repairs(p), sqlite_storage::open_in(directories.back()),
                                       sqlite_storage::open_node_storage_in(own_directories.back()), echo{}, 0));
     }
     const std::array<bool, 3> all{true, true, true};
@@ -753,7 +759,7 @@ TEST_CASE("a node that stops in a repair starts clean, repairs by itself and vot
     REQUIRE(nodes.front().get_sequence_paxos().repairs());
     nodes.front().stop();
     end_without_stop(nodes.front());
-    auto later = config_of(1);
+    auto later = with_two_repairs(1);
     later.first_start = false;
     nodes.front() = *node_t::with(later, sqlite_storage::open_in(directories.front()),
                                   sqlite_storage::open_node_storage_in(own_directories.front()), echo{}, 10);
@@ -882,6 +888,125 @@ TEST_CASE("the second damage waits for the operator, and allow_one_more_repair a
     }
     CHECK(n.get_sequence_paxos().votes());
     CHECK(*n.read_decided_suffix(0) == std::vector{make_entry(1), make_entry(2)});
+}
+
+namespace {
+
+struct cluster_with_own_storage {
+    std::vector<std::filesystem::path> directories;
+    std::vector<std::filesystem::path> own_directories;
+    std::vector<node_t> nodes;
+};
+
+cluster_with_own_storage three_nodes_with_repairs(const std::uint64_t automatic_repairs)
+{
+    cluster_with_own_storage c;
+    for (node_id p = 1; p <= 3; ++p) {
+        c.directories.push_back(sqlite_storage::new_directory());
+        c.own_directories.push_back(sqlite_storage::new_directory());
+        auto config = config_of(p);
+        config.automatic_repairs = automatic_repairs;
+        c.nodes.push_back(*node_t::with(config, sqlite_storage::open_in(c.directories.back()),
+                                        sqlite_storage::open_node_storage_in(c.own_directories.back()), echo{}, 0));
+    }
+    return c;
+}
+
+void decide_on(cluster_with_own_storage& c, const std::uint8_t v)
+{
+    const std::array<bool, 3> all{true, true, true};
+    for (int i = 0; i < rounds; ++i) {
+        step(c.nodes, all);
+    }
+    const auto leader = c.nodes[0].get_sequence_paxos().get_promise()->pid;
+    batches::commit(c.nodes.at(leader - 1), c.nodes.at(leader - 1).append(make_entry(v)));
+    for (int i = 0; i < rounds; ++i) {
+        step(c.nodes, all);
+    }
+}
+
+void damage_node_1_and_step(cluster_with_own_storage& c)
+{
+    flip_the_kind_of_the_last_record(c.directories.front());
+    batches::commit(c.nodes.front(), c.nodes.front().handle_incoming(std::vector<konsens::message>{}));
+    REQUIRE(c.nodes.front().get_sequence_paxos().repairs());
+}
+
+void restart_node_1(cluster_with_own_storage& c, const std::uint64_t automatic_repairs)
+{
+    c.nodes.front().stop();
+    end_without_stop(c.nodes.front());
+    auto later = config_of(1);
+    later.first_start = false;
+    later.automatic_repairs = automatic_repairs;
+    c.nodes.front() = *node_t::with(later, sqlite_storage::open_in(c.directories.front()),
+                                    sqlite_storage::open_node_storage_in(c.own_directories.front()), echo{}, 10);
+}
+
+}
+
+// Owner 2026-12-11, plan repair-discard-and-limit 3.1: each start of a
+// repair counts, also one that a stop interrupts. In the Jepsen run of
+// 2026-11-11 node 3 restarted its repair 17 times, because a repair that
+// never ended never counted. With the default limit of one start, the
+// start after the stop waits for the operator.
+TEST_CASE("a repair that a stop interrupts counts, and the next start waits for the operator")
+{
+    auto c = three_nodes_with_repairs(konsens::default_automatic_repairs);
+    decide_on(c, 1);
+    damage_node_1_and_step(c);
+    CHECK_FALSE(c.nodes.front().waits_for_the_operator());
+    restart_node_1(c, konsens::default_automatic_repairs);
+    CHECK_FALSE(c.nodes.front().retired());
+    CHECK(c.nodes.front().get_sequence_paxos().repairs());
+    CHECK(c.nodes.front().waits_for_the_operator());
+    REQUIRE(c.nodes.front().allow_one_more_repair());
+    const std::array<bool, 3> all{true, true, true};
+    for (int i = 0; i < rounds; ++i) {
+        step(c.nodes, all);
+    }
+    CHECK(c.nodes.front().get_sequence_paxos().votes());
+}
+
+// The limit is the field automatic_repairs of the configuration. Three
+// starts run by themselves and the fourth waits, so the operator sets how
+// often a disk may fail before a person looks at it.
+TEST_CASE("automatic_repairs starts of a repair run by themselves, and the next one waits")
+{
+    constexpr std::uint64_t limit = 3;
+    auto c = three_nodes_with_repairs(limit);
+    const std::array<bool, 3> all{true, true, true};
+    for (std::uint64_t start = 0; start < limit; ++start) {
+        decide_on(c, static_cast<std::uint8_t>(start + 1));
+        damage_node_1_and_step(c);
+        CHECK_FALSE(c.nodes.front().waits_for_the_operator());
+        for (int i = 0; i < rounds; ++i) {
+            step(c.nodes, all);
+        }
+        REQUIRE(c.nodes.front().get_sequence_paxos().votes());
+    }
+    decide_on(c, static_cast<std::uint8_t>(limit + 1));
+    damage_node_1_and_step(c);
+    CHECK(c.nodes.front().waits_for_the_operator());
+}
+
+// With the limit 0 every repair waits for the operator, and the operator
+// can still allow one. Review S1: a call that writes 0 and then checks
+// 0 >= 0 never started a repair.
+TEST_CASE("with automatic_repairs = 0 each repair waits, and allow_one_more_repair starts it")
+{
+    auto c = three_nodes_with_repairs(0);
+    decide_on(c, 1);
+    damage_node_1_and_step(c);
+    CHECK(c.nodes.front().waits_for_the_operator());
+    REQUIRE(c.nodes.front().allow_one_more_repair());
+    CHECK_FALSE(c.nodes.front().waits_for_the_operator());
+    const std::array<bool, 3> all{true, true, true};
+    for (int i = 0; i < rounds; ++i) {
+        step(c.nodes, all);
+    }
+    CHECK(c.nodes.front().get_sequence_paxos().votes());
+    CHECK(*c.nodes.front().read_decided_suffix(0) == std::vector{make_entry(1)});
 }
 
 // allow_one_more_repair answers a node that waits in a repair. A call on a

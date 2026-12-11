@@ -93,8 +93,12 @@ are CBOR (RFC 8949). The checksum of each stored entry is CRC32C
   CRC, or a missing row, the node stops voting and answers each call
   with `client_errc::repairing`. It takes a copy from a peer only when
   the SHA-256 chain of the copy gives the chain of the next record. Then
-  it votes again. One repair runs by itself; each further repair waits
-  until the operator calls `allow_one_more_repair()`.
+  it votes again. When a majority of the other nodes does not hold the
+  entry, and none of them can still accept it, the entry was never
+  committed: the node discards it and every entry after it, as
+  Protocol-Aware Recovery (FAST 2018) does. Each start of a repair
+  counts. After `automatic_repairs` starts (default 1), each further
+  start waits until the operator calls `allow_one_more_repair()`.
 - **A fault of the own node ends the node.** When a node finds a damage
   that no record shows, a chosen result that fails its CRC on the node,
   a value that reads back different, or its own result outside the
@@ -321,6 +325,7 @@ shows node 1 of three. Each node has its own `pid` and `peer_address`;
 | `node.max_frame_bytes` | The largest message between nodes. | 1 GiB |
 | `node.max_body_bytes` | The largest value of a client. | 1 MiB |
 | `node.max_store_bytes` | The largest store. | 64 GiB |
+| `node.automatic_repairs` | Starts of a repair before the node waits for the operator. 0 makes each repair wait. | 1 |
 | `peers.pid`, `peers.address` | Another node of the cluster. | |
 
 An address is `host:port`, `[v6]:port` or `unix:<path>`. The path of a
@@ -341,8 +346,8 @@ directory belongs to the user of konsensd, and no other user writes to
 it. The path of the socket has at most 107 bytes. The file system of
 the runtime directory must hold a Unix socket. LazyFS holds none.
 
-The node repairs a damage of its log once by itself. At a further
-damage, it stops voting and writes to its log:
+The node starts a repair of its log `node.automatic_repairs` times by
+itself. At a further start, it stops voting and writes to its log:
 
 ```
 konsensd: node 2 waits for the operator; POST /repair/allow-one-more on /var/lib/konsensd/control/control.sock allows one more repair
@@ -444,8 +449,9 @@ takes no part in the cluster. The other two nodes serve the clients.
 
 A node that repairs its store answers 503 during the repair. A SIGTERM
 during the repair stops the node cleanly at once. The next start finds
-the damage again and repairs it; the stopped repair does not count. A
-node that waits for the operator stops cleanly too, and waits for the
+the damage again; the stopped repair counts as a start. With the
+default `node.automatic_repairs = 1`, the next start waits for the
+operator. A node that waits for the operator stops cleanly too, and waits for the
 operator again after its next start.
 
 ### Clients

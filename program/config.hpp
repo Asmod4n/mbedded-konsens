@@ -44,6 +44,7 @@ struct config {
     std::vector<peer> peers;
     bool sync_by_the_caller;
     std::size_t check_threads;
+    std::uint64_t automatic_repairs;
 
     friend bool operator==(const config&, const config&) = default;
 };

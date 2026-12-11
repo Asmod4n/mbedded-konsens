@@ -37,6 +37,7 @@ write_config() {
         printf 'peer_address = "%s"\n' "$(peer_address "$p")"
         printf 'client_address = "%s"\n' "$(client_address "$p")"
         [ "$sync" = sync ] && printf 'sync_by_the_caller = true\n'
+        [ "$p" = 2 ] && printf 'automatic_repairs = 2\n'
         for q in 1 2 3; do
             [ "$q" = "$p" ] && continue
             printf '\n[[peers]]\npid = %s\naddress = "%s"\n' "$q" "$(peer_address "$q")"
@@ -295,8 +296,10 @@ check "--first-start after a clean stop serves a write" put_until_stored 3 after
 # Owner 2026-11-09: a SIGTERM during a repair stops the node cleanly at
 # once. Before, it waited for the end of the repair, and a node whose peers
 # were gone waited until SIGKILL and was retired (Jepsen, rw-register,
-# node 2). The repair that the stop interrupts does not count, so the next
-# start repairs by itself. The changed byte is the first byte of the
+# node 2). Owner 2026-12-11: the repair that the stop interrupts counts as
+# a start, so that a repair that never ends does not restart for ever.
+# Node 2 has automatic_repairs = 2, so its next start still repairs by
+# itself. The changed byte is the first byte of the
 # encoded entry, so the CRC of the record fails; a changed byte in the
 # tail is repaired at the start and opens no repair. Node 2 starts alone,
 # so no peer answers its repair until nodes 1 and 3 start.
@@ -392,7 +395,7 @@ check "a POST at node 1, which votes, answers 409" test "$(control 1)" = 409
 check "the 409 names its problem type" grep -q "not-waiting-for-the-operator" "$dir/body"
 check "node 1 lives after the POST" alive 1
 
-# The first repair used the one repair that runs by itself, so a second
+# The first repair used both starts that run by themselves, so a second
 # damage of node 2 waits for the operator. Without the POST, node 2
 # waits for ever, and a stop retires it.
 check "node 2 stops cleanly before the second damage" stop 2

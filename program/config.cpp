@@ -30,7 +30,8 @@ constexpr std::array node_keys{std::string_view{"pid"},
                                std::string_view{"max_store_bytes"},
                                std::string_view{"build_from"},
                                std::string_view{"sync_by_the_caller"},
-                               std::string_view{"check_threads"}};
+                               std::string_view{"check_threads"},
+                               std::string_view{"automatic_repairs"}};
 constexpr std::array peer_keys{std::string_view{"pid"}, std::string_view{"address"}};
 constexpr std::array top_keys{std::string_view{"cluster"}, std::string_view{"node"}, std::string_view{"peers"}};
 
@@ -265,6 +266,11 @@ std::expected<config, config_error> parse_config(const std::string_view text)
     if (!check_threads) [[unlikely]] {
         return std::unexpected(check_threads.error());
     }
+    const auto automatic_repairs =
+        number_in<std::uint64_t>(n, "automatic_repairs", konsens::default_automatic_repairs, 0);
+    if (!automatic_repairs) [[unlikely]] {
+        return std::unexpected(automatic_repairs.error());
+    }
     auto peers = peers_in(top);
     if (!peers) [[unlikely]] {
         return std::unexpected(peers.error());
@@ -289,7 +295,8 @@ std::expected<config, config_error> parse_config(const std::string_view text)
                   std::move(*build_from),
                   std::move(*peers),
                   *sync_by_the_caller,
-                  *check_threads};
+                  *check_threads,
+                  *automatic_repairs};
 }
 
 konsens::node_config node_config_of(const config& c, const bool first_start)
@@ -300,7 +307,8 @@ konsens::node_config node_config_of(const config& c, const bool first_start)
     }
     return {c.configuration_id, c.pid,         std::move(peers), c.leader_priority,
             c.election_ticks,   c.resend_ticks, c.build_from,     first_start, c.sync_by_the_caller,
-            c.check_threads};
+            c.check_threads,    konsens::default_cluster_shutdown_resends,
+            c.automatic_repairs};
 }
 
 }

@@ -30,6 +30,7 @@ max_body_bytes = 512
 max_store_bytes = 8192
 build_from = [5, 6]
 sync_by_the_caller = true
+automatic_repairs = 3
 
 [[peers]]
 pid = 2
@@ -107,6 +108,8 @@ TEST_CASE("each field of a whole config is read")
     CHECK(n.first_start);
     CHECK(c->sync_by_the_caller);
     CHECK(n.sync_by_the_caller);
+    CHECK(c->automatic_repairs == 3);
+    CHECK(n.automatic_repairs == 3);
 }
 
 // The optional fields have defaults, so a short config from a person
@@ -125,6 +128,7 @@ TEST_CASE("the optional fields take their defaults")
     CHECK(c->max_store_bytes == konsensd::default_max_store_bytes);
     CHECK(c->build_from.empty());
     CHECK(!c->sync_by_the_caller);
+    CHECK(c->automatic_repairs == konsens::default_automatic_repairs);
     CHECK(!konsensd::node_config_of(*c, false).first_start);
 }
 

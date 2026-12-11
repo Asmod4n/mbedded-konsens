@@ -47,6 +47,7 @@ inline constexpr bool built_for_debugging = true;
 #endif
 
 inline constexpr std::uint32_t default_cluster_shutdown_resends = 3;
+inline constexpr std::uint64_t default_automatic_repairs = 1;
 
 struct node_config {
     std::uint32_t configuration_id;
@@ -60,6 +61,7 @@ struct node_config {
     bool sync_by_the_caller{};
     std::size_t check_threads{};
     std::uint32_t cluster_shutdown_resends{default_cluster_shutdown_resends};
+    std::uint64_t automatic_repairs{default_automatic_repairs};
 };
 
 struct sync_request {
@@ -148,7 +150,6 @@ private:
     std::uint64_t number_;
 };
 
-inline constexpr std::uint64_t automatic_repairs = 1;
 template <typename S>
 concept storage_with_readers = storage<S> && requires(const S& s) {
     { s.open_a_reader() };
@@ -771,11 +772,12 @@ public:
             throw std::logic_error(
                 "konsens: allow_one_more_repair needs a node that waits for the operator in a repair");
         }
-        if (auto w = own_storage_.write_the_repair_count(0); !w) [[unlikely]] {
-            throw sync_error(w.error(), "konsens: the node storage failed to keep the count of repairs");
+        const auto ranges = seq_paxos_.find_the_damaged_ranges();
+        if (!ranges || ranges->empty()) [[unlikely]] {
+            return std::unexpected(make_error_code(paxos_errc::inconsistent_storage));
         }
         waits_for_the_operator_ = false;
-        if (!start_the_repair()) [[unlikely]] {
+        if (!run_a_counted_repair(*ranges, 0)) [[unlikely]] {
             return std::unexpected(make_error_code(paxos_errc::inconsistent_storage));
         }
         return {};
@@ -1198,7 +1200,8 @@ private:
         : seq_paxos_(std::move(seq_paxos)), own_storage_(std::move(own_storage)), ble_(std::move(ble)),
           ble_config_(ble_config_of(config)), election_clock_{0, config.election_tick_timeout},
           resend_message_clock_{0, config.resend_message_tick_timeout}, machine_(std::move(machine)), nonce_(nonce),
-          sync_by_the_caller_(config.sync_by_the_caller), cluster_shutdown_resends_(config.cluster_shutdown_resends)
+          sync_by_the_caller_(config.sync_by_the_caller), cluster_shutdown_resends_(config.cluster_shutdown_resends),
+          automatic_repairs_(config.automatic_repairs)
     {
         nodes_ = config.peers;
         nodes_.push_back(config.pid);
@@ -1307,13 +1310,21 @@ private:
         drop_held_messages_and_replies();
         drop_the_client_rounds();
         reply_to_the_waiting_calls(make_error_code(client_errc::repairing));
-        if (*count >= automatic_repairs) {
+        if (*count >= automatic_repairs_) {
             seq_paxos_.wait_for_the_repair(*ranges);
             static_cast<void>(seq_paxos_.take_outgoing_messages());
             waits_for_the_operator_ = true;
             return true;
         }
-        const auto left = seq_paxos_.repair_locally(*ranges);
+        return run_a_counted_repair(*ranges, *count);
+    }
+
+    bool run_a_counted_repair(const std::span<const index_range> ranges, const std::uint64_t count)
+    {
+        if (auto w = own_storage_.write_the_repair_count(count + 1); !w) [[unlikely]] {
+            throw sync_error(w.error(), "konsens: the node storage failed to keep the count of repairs");
+        }
+        const auto left = seq_paxos_.repair_locally(ranges);
         if (!left) [[unlikely]] {
             return false;
         }
@@ -1345,13 +1356,6 @@ private:
 
     result vote_again_after_the_repair()
     {
-        const auto count = own_storage_.get_repair_count();
-        if (!count) [[unlikely]] {
-            return std::unexpected(count.error());
-        }
-        if (auto w = own_storage_.write_the_repair_count(*count + 1); !w) [[unlikely]] {
-            throw sync_error(w.error(), "konsens: the node storage failed to keep the count of repairs");
-        }
         const auto promise = seq_paxos_.get_promise();
         if (!promise) [[unlikely]] {
             return std::unexpected(promise.error());
@@ -2786,6 +2790,7 @@ private:
     bool resend_answer_{};
     std::optional<cluster_config> next_config_;
     std::uint32_t cluster_shutdown_resends_;
+    std::uint64_t automatic_repairs_;
     std::optional<std::pair<node_id, ballot>> taken_cluster_shutdown_;
     std::optional<sent_cluster_shutdown> sent_cluster_shutdown_;
     std::vector<message> cluster_shutdown_outgoing_;
